@@ -1,0 +1,477 @@
+---
+title: "final"
+output:
+  word_document: default
+  html_document: default
+date: "2026-05-03"
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+library(readxl)
+library(dplyr)
+library(ggplot2)
+library(pROC)
+library(car)
+library(caret)
+library(glmnet)
+library(e1071)
+library(MASS)
+library(gbm)
+library(bnlearn)
+
+set.seed(123)
+if (!dir.exists("result")) dir.create("result")
+
+#Read raw Excel data
+data <- read_excel("default of credit card clients.xls")
+
+#Remove original column names
+colnames(data) <- NULL
+#Set first row as column names
+colnames(data) <- as.character(data[1, ])
+#Remove the first row (used as column names)
+clean_data <- data[-1, ]
+
+#Rename columns: empty ID column, x1-x23 predictors, Y response
+final_colnames <- c("", paste0("x", 1:23), "Y")
+colnames(clean_data) <- final_colnames
+
+#Remove the first column (ID column)
+clean_data <- clean_data[, -1]
+
+#Check missing values
+na_count <- colSums(is.na(clean_data))
+print("Missing value count:")
+print(na_count)
+
+#Define numeric variables
+numeric_vars <- c("x1", "x5", paste0("x", 6:11), paste0("x", 12:23))
+#Convert variables to numeric type
+clean_data[numeric_vars] <- lapply(clean_data[numeric_vars], as.numeric)
+
+#Convert categorical variables to factors
+clean_data$x2 <- factor(clean_data$x2, levels = c(1, 2), labels = c("Male", "Female"))
+clean_data$x3 <- factor(clean_data$x3)
+clean_data$x4 <- factor(clean_data$x4)
+clean_data$Y <- factor(clean_data$Y, levels = c(0, 1), labels = c("No", "Yes"))
+
+#Winsorization function to handle outliers
+handle_outliers <- function(x) {
+  qnt <- quantile(x, probs = c(.25, .75), na.rm = TRUE)
+  caps <- quantile(x, probs = c(.05, .95), na.rm = TRUE)
+  h <- 1.5 * IQR(x, na.rm = TRUE)
+  x[x < (qnt[1] - h)] <- caps[1]
+  x[x > (qnt[2] + h)] <- caps[2]
+  return(x)
+}
+
+#Apply outlier treatment to amount variables
+amt_vars <- paste0("x", 12:23)
+clean_data[amt_vars] <- lapply(clean_data[amt_vars], handle_outliers)
+
+#Standardize numeric features (center and scale)
+preprocess_params <- preProcess(clean_data[, numeric_vars], method = c("center", "scale"))
+clean_data_final <- predict(preprocess_params, clean_data)
+
+#Check dataset dimensions
+data_dim <- dim(clean_data_final)
+print("Dataset dimensions:")
+print(data_dim)
+
+#Check variable structures
+print("Variable structure:")
+str(clean_data_final)
+
+#Summary statistics
+print("Summary statistics:")
+summary(clean_data_final)
+
+#Target variable distribution
+target_table <- table(clean_data_final$Y)
+target_prop <- prop.table(target_table)
+print("Target variable distribution:")
+print(target_table)
+print("Target variable proportion:")
+print(target_prop)
+
+#Correlation analysis for numeric variables (Fixed with base R indexing)
+numeric_cols <- clean_data_final[, numeric_vars]
+cor_matrix <- cor(numeric_cols, use = "complete.obs")
+print("Pearson correlation matrix:")
+print(round(cor_matrix, 2))
+
+#Plot and save target variable distribution
+p1 <- ggplot(clean_data_final, aes(x = Y, fill = Y)) +
+  geom_bar() +
+  labs(title = "Target Variable Distribution", x = "Default Payment Next Month")
+print(p1)
+ggsave("result/target_distribution.png", plot = p1, width = 8, height = 5, dpi = 300)
+
+#Plot and save correlation heatmap
+cor_df <- as.data.frame.table(cor_matrix)
+p2 <- ggplot(cor_df, aes(Var1, Var2, fill = Freq)) +
+  geom_tile() +
+  scale_fill_gradient2(low = "blue", high = "red", mid = "white", midpoint = 0) +
+  theme(axis.text.x = element_text(angle = 90, hjust = 1)) +
+  labs(title = "Correlation Heatmap", fill = "Correlation")
+print(p2)
+ggsave("result/correlation_heatmap.png", plot = p2, width = 12, height = 10, dpi = 300)
+```
+
+
+```{r}
+#Model Assumption Testing
+#Multicollinearity Test
+library(car)
+full_model <- glm(Y ~ ., data = clean_data_final, family = binomial)
+vif_values <- vif(full_model)
+cat("=== VIF Multicollinearity Test (VIF < 10: Pass) ===\n")
+print(sort(vif_values, decreasing = TRUE))
+
+#Outlier Processing Validation
+par(mfrow = c(1, 2))
+boxplot(clean_data_final$x12, main = "x12 After Processing")
+boxplot(clean_data_final$x13, main = "x13 After Processing")
+
+#Feature Normality Test
+cat("Normality Test (p > 0.05: Normal Distribution) \n")
+print(shapiro.test(clean_data_final$x1[1:5000])) #Sampling test
+
+#Class Imbalance Test
+cat("Target Variable Distribution\n")
+print(table(clean_data_final$Y))
+print(prop.table(table(clean_data_final$Y)))
+
+#Linearity Assumption Test
+library(dplyr)
+box_tidwell_data <- clean_data_final %>%
+  mutate(across(all_of(numeric_vars), ~ .x * log(.x + abs(min(.x)) + 1)))
+bt_model <- glm(Y ~ ., data = box_tidwell_data, family = binomial)
+cat("Box-Tidwell Linearity Assumption Test\n")
+print(summary(bt_model))
+```
+
+
+
+```{r}
+clean_data_final <- as.data.frame(clean_data_final)
+response_var <- "Y"
+clean_data_final[[response_var]] <- relevel(clean_data_final[[response_var]], ref = "No")
+
+dummy <- dummyVars(" ~ .", data = clean_data_final[, !colnames(clean_data_final) %in% response_var])
+x_matrix <- predict(dummy, newdata = clean_data_final[, !colnames(clean_data_final) %in% response_var])
+
+bn_data <- cbind(as.data.frame(x_matrix), Y = clean_data_final[[response_var]])
+continuous_cols <- sapply(bn_data, is.numeric)
+
+for (col in names(continuous_cols)) {
+  if (continuous_cols[col]) {
+    if (length(unique(bn_data[[col]])) <= 5) {
+      next
+    }
+    bn_data[[col]] <- bnlearn::discretize(
+      bn_data[, col, drop = FALSE],
+      method = "interval",
+      breaks = 3
+    )[, 1]
+  }
+}
+
+bn_data[] <- lapply(bn_data, as.factor)
+
+n <- nrow(clean_data_final)
+p <- ncol(x_matrix)
+
+ctrl_list <- list(
+  "Original" = trainControl(method = "cv", number = 5, classProbs = TRUE, summaryFunction = twoClassSummary, savePredictions = "final", allowParallel = FALSE),
+  "Down-sampled" = trainControl(method = "cv", number = 5, sampling = "down", classProbs = TRUE, summaryFunction = twoClassSummary, savePredictions = "final", allowParallel = FALSE),
+  "Bootstrap" = trainControl(method = "cv", number = 5, classProbs = TRUE, summaryFunction = twoClassSummary, savePredictions = "final", allowParallel = FALSE)
+)
+```
+
+```{r}
+#asses
+get_metrics <- function(model, model_name, samp_name, cpu_time) {
+  pred <- model$pred
+  cm <- confusionMatrix(pred$pred, pred$obs, positive = "Yes")
+  roc_obj <- roc(pred$obs, pred$Yes, levels = c("No", "Yes"))
+  data.frame(
+    Model = model_name,
+    Sampling = samp_name,
+    Accuracy = as.numeric(cm$overall["Accuracy"]),
+    Precision = as.numeric(cm$byClass["Precision"]),
+    Recall = as.numeric(cm$byClass["Recall"]),
+    AUC = as.numeric(auc(roc_obj)),
+    CPU_Time = cpu_time,
+    stringsAsFactors = FALSE
+  )
+}
+
+get_metrics_bn <- function(pred_class, pred_prob, obs, model_name, samp_name, cpu_time) {
+  cm <- confusionMatrix(pred_class, obs, positive = "Yes")
+  roc_obj <- roc(obs, pred_prob[, "Yes"], levels = c("No", "Yes"))
+  data.frame(
+    Model = model_name,
+    Sampling = samp_name,
+    Accuracy = as.numeric(cm$overall["Accuracy"]),
+    Precision = as.numeric(cm$byClass["Precision"]),
+    Recall = as.numeric(cm$byClass["Recall"]),
+    AUC = as.numeric(auc(roc_obj)),
+    CPU_Time = cpu_time,
+    stringsAsFactors = FALSE
+  )
+}
+```
+
+```{r}
+#CART
+res_block1 <- data.frame()
+sampling_all <- c("Original", "Down-sampled", "Bootstrap")
+model_names1 <- c("CART")
+methods1 <- c("rpart")
+
+for (samp in sampling_all) {
+  ctrl <- ctrl_list[[samp]]
+  for (i in seq_along(model_names1)) {
+    set.seed(123)
+    cpu_time <- sum(system.time({
+      model <- train(x = x_matrix, y = clean_data_final[[response_var]], method = methods1[i], trControl = ctrl, metric = "ROC")
+    })[c("user.self", "sys.self")])
+    res_block1 <- rbind(res_block1, get_metrics(model, model_names1[i], samp, cpu_time))
+  }
+}
+```
+
+```{r}
+#Logistic Regression
+res_block5 <- data.frame()
+for (samp in sampling_all) {
+  ctrl <- ctrl_list[[samp]]
+  set.seed(123)
+  cpu_time <- sum(system.time({
+    model <- train(x = x_matrix, y = clean_data_final[[response_var]], method = "glm", trControl = ctrl, metric = "ROC")
+  })[c("user.self", "sys.self")])
+  res_block5 <- rbind(res_block5, get_metrics(model, "Logistic Regression", samp, cpu_time))
+}
+```
+
+```{r}
+#Random Forest
+res_block7 <- data.frame()
+ntree_rf <- 50
+for (samp in sampling_all) {
+  ctrl <- ctrl_list[[samp]]
+  set.seed(123)
+  cpu_time <- sum(system.time({
+    model <- train(x = x_matrix, y = clean_data_final[[response_var]], method = "rf", trControl = ctrl, metric = "ROC", ntree = ntree_rf)
+  })[c("user.self", "sys.self")])
+  res_block7 <- rbind(res_block7, get_metrics(model, "Random Forest", samp, cpu_time))
+}
+```
+
+```{r}
+#LASSO, Ridge
+res_block2 <- data.frame()
+model_names2 <- c("LASSO", "Ridge")
+grids2 <- list(
+  expand.grid(alpha = 1, lambda = seq(0.001, 0.1, length = 10)),
+  expand.grid(alpha = 0, lambda = seq(0.001, 0.1, length = 10))
+)
+
+for (samp in sampling_all) {
+  ctrl <- ctrl_list[[samp]]
+  for (i in seq_along(model_names2)) {
+    set.seed(123)
+    cpu_time <- sum(system.time({
+      model <- train(x = x_matrix, y = clean_data_final[[response_var]], method = "glmnet", trControl = ctrl, metric = "ROC", tuneGrid = grids2[[i]])
+    })[c("user.self", "sys.self")])
+    res_block2 <- rbind(res_block2, get_metrics(model, model_names2[i], samp, cpu_time))
+  }
+}
+```
+
+```{r}
+#GBM
+res_block3 <- data.frame()
+for (samp in sampling_all) {
+  ctrl <- ctrl_list[[samp]]
+  set.seed(123)
+  cpu_time <- sum(system.time({
+    model <- train(x = x_matrix, y = clean_data_final[[response_var]], method = "gbm", trControl = ctrl, metric = "ROC", verbose = FALSE)
+  })[c("user.self", "sys.self")])
+  res_block3 <- rbind(res_block3, get_metrics(model, "GBM", samp, cpu_time))
+}
+```
+
+```{r}
+#Naive Bayes
+run_nb <- function(samp_type) {
+  acc <- prec <- rec <- auc_vec <- cpu_time_vec <- c()
+  
+  if (samp_type == "Bootstrap") {
+    n_iter <- 5
+    for (i in 1:n_iter) {
+      idx <- sample(1:nrow(clean_data_final), replace = TRUE)
+      train_x <- x_matrix[idx, ]
+      train_y <- clean_data_final[[response_var]][idx]
+      test_idx <- unique(-idx)
+      if (length(test_idx) == 0) next
+      test_x <- x_matrix[test_idx, ]
+      test_y <- clean_data_final[[response_var]][test_idx]
+      
+      cpu_time <- sum(system.time({
+        model <- e1071::naiveBayes(train_x, train_y)
+        pred_class <- predict(model, test_x)
+        pred_prob <- predict(model, test_x, type = "raw")
+      })[c("user.self", "sys.self")])
+      
+      cm <- confusionMatrix(pred_class, test_y, positive = "Yes")
+      roc_obj <- roc(test_y, pred_prob[, "Yes"], levels = c("No", "Yes"))
+      
+      acc <- c(acc, cm$overall["Accuracy"])
+      prec <- c(prec, cm$byClass["Precision"])
+      rec <- c(rec, cm$byClass["Recall"])
+      auc_vec <- c(auc_vec, auc(roc_obj))
+      cpu_time_vec <- c(cpu_time_vec, cpu_time)
+    }
+  } else {
+    folds <- createFolds(clean_data_final[[response_var]], k = 5)
+    for (i in 1:5) {
+      test_idx <- folds[[i]]
+      train_x <- x_matrix[-test_idx, ]
+      train_y <- clean_data_final[[response_var]][-test_idx]
+      test_x <- x_matrix[test_idx, ]
+      test_y <- clean_data_final[[response_var]][test_idx]
+      
+      if (samp_type == "Down-sampled") {
+        ds <- downSample(train_x, train_y)
+        train_x <- ds[, !colnames(ds) %in% "Class"]
+        train_y <- ds$Class
+      }
+      
+      cpu_time <- sum(system.time({
+        model <- e1071::naiveBayes(train_x, train_y)
+        pred_class <- predict(model, test_x)
+        pred_prob <- predict(model, test_x, type = "raw")
+      })[c("user.self", "sys.self")])
+      
+      cm <- confusionMatrix(pred_class, test_y, positive = "Yes")
+      roc_obj <- roc(test_y, pred_prob[, "Yes"], levels = c("No", "Yes"))
+      
+      acc <- c(acc, cm$overall["Accuracy"])
+      prec <- c(prec, cm$byClass["Precision"])
+      rec <- c(rec, cm$byClass["Recall"])
+      auc_vec <- c(auc_vec, auc(roc_obj))
+      cpu_time_vec <- c(cpu_time_vec, cpu_time)
+    }
+  }
+  
+  data.frame(
+    Model = "Naive Bayes",
+    Sampling = samp_type,
+    Accuracy = mean(acc),
+    Precision = mean(prec),
+    Recall = mean(rec),
+    AUC = mean(auc_vec),
+    CPU_Time = mean(cpu_time_vec),
+    stringsAsFactors = FALSE
+  )
+}
+
+res_block4 <- rbind(
+  run_nb("Original"),
+  run_nb("Down-sampled"),
+  run_nb("Bootstrap")
+)
+```
+
+```{r}
+#Bayesian Network (bnlearn)
+run_bn <- function(samp_type) {
+  acc <- prec <- rec <- auc_vec <- cpu_time_vec <- c()
+  
+  if (samp_type == "Bootstrap") {
+    n_iter <- 5
+    for (i in 1:n_iter) {
+      idx <- sample(1:nrow(bn_data), replace = TRUE)
+      train_data <- bn_data[idx, ]
+      test_idx <- unique(-idx)
+      if (length(test_idx) == 0) next
+      test_data <- bn_data[test_idx, ]
+      
+      cpu_time <- sum(system.time({
+        dag <- hc(train_data)
+        fitted <- bn.fit(dag, train_data)
+        pred_class <- predict(fitted, node = "Y", data = test_data)
+        pred_prob <- predict(fitted, node = "Y", data = test_data, prob = TRUE)
+        pred_prob_matrix <- t(attr(pred_prob, "prob"))
+      })[c("user.self", "sys.self")])
+      
+      cm <- confusionMatrix(pred_class, test_data$Y, positive = "Yes")
+      roc_obj <- roc(test_data$Y, pred_prob_matrix[, "Yes"], levels = c("No", "Yes"))
+      
+      acc <- c(acc, cm$overall["Accuracy"])
+      prec <- c(prec, cm$byClass["Precision"])
+      rec <- c(rec, cm$byClass["Recall"])
+      auc_vec <- c(auc_vec, auc(roc_obj))
+      cpu_time_vec <- c(cpu_time_vec, cpu_time)
+    }
+  } else {
+    folds <- createFolds(bn_data$Y, k = 5)
+    for (i in 1:5) {
+      test_idx <- folds[[i]]
+      train_data <- bn_data[-test_idx, ]
+      test_data <- bn_data[test_idx, ]
+      
+      if (samp_type == "Down-sampled") {
+        ds <- downSample(train_data[, !colnames(train_data) %in% "Y"], train_data$Y)
+        colnames(ds)[colnames(ds) == "Class"] <- "Y"
+        train_data <- ds
+      }
+      
+      cpu_time <- sum(system.time({
+        dag <- hc(train_data)
+        fitted <- bn.fit(dag, train_data)
+        pred_class <- predict(fitted, node = "Y", data = test_data)
+        pred_prob <- predict(fitted, node = "Y", data = test_data, prob = TRUE)
+        pred_prob_matrix <- t(attr(pred_prob, "prob"))
+      })[c("user.self", "sys.self")])
+      
+      cm <- confusionMatrix(pred_class, test_data$Y, positive = "Yes")
+      roc_obj <- roc(test_data$Y, pred_prob_matrix[, "Yes"], levels = c("No", "Yes"))
+      
+      acc <- c(acc, cm$overall["Accuracy"])
+      prec <- c(prec, cm$byClass["Precision"])
+      rec <- c(rec, cm$byClass["Recall"])
+      auc_vec <- c(auc_vec, auc(roc_obj))
+      cpu_time_vec <- c(cpu_time_vec, cpu_time)
+    }
+  }
+  
+  data.frame(
+    Model = "Bayesian Network",
+    Sampling = samp_type,
+    Accuracy = mean(acc),
+    Precision = mean(prec),
+    Recall = mean(rec),
+    AUC = mean(auc_vec),
+    CPU_Time = mean(cpu_time_vec),
+    stringsAsFactors = FALSE
+  )
+}
+
+res_block8 <- rbind(
+  run_bn("Original"),
+  run_bn("Down-sampled"),
+  run_bn("Bootstrap")
+)
+```
+
+```{r}
+final_result <- rbind(res_block1, res_block2, res_block3, res_block4, res_block5,  res_block7, res_block8)
+write.csv(final_result, "result/modelresult_final.csv", row.names = FALSE)
+```
